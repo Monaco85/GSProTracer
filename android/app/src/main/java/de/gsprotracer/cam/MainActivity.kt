@@ -64,6 +64,9 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
     private var resumed = false
     private var updateBusy = false
     @Volatile private var ballType = ""
+    @Volatile private var triggerSource = "legacy"
+    private val clubAddress = ClubAddress()
+    private fun cameraEnabled() = triggerSource == "camera" || (triggerSource == "legacy" && ballType == "foam")
     private val departure = BallDeparture()
     private val patch = IntArray(BallDeparture.PATCH_SIZE * BallDeparture.PATCH_SIZE)
     private var markBall = false
@@ -166,7 +169,7 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
             }
             override fun onDraw(canvas: Canvas) {
                 val p = ballPoint ?: return
-                paint.color = if (departure.ready) Color.GREEN else Color.YELLOW
+                paint.color = if (departure.ready || clubAddress.state == ClubAddress.State.ADDRESSED) Color.GREEN else Color.YELLOW
                 canvas.drawCircle(texture.left + p.x * texture.width, texture.top + p.y * texture.height,
                     11f * resources.displayMetrics.density, paint)
             }
@@ -544,13 +547,15 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
             ui { clipText = "Kameraauslösung abgebrochen." }
             return
         }
-        if (ballType != "foam" || !link.connected || recorder.bufferedSeconds() < 1.0) {
+        if (!cameraEnabled() || !link.connected || recorder.bufferedSeconds() < 1.0) {
             ui { clipText = "Auf die Verbindung und mindestens eine Sekunde Kamerapuffer warten." }
             return
         }
         markBall = true
         btnDetect.text = "Abbrechen"
-        ui { clipText = "Ruhenden Ball in der Vorschau antippen." }
+        ui { clipText = if (triggerSource == "camera")
+            "Ohne Schläger die Stelle direkt hinter dem Ball antippen, an der der Schlägerkopf stehen wird."
+            else "Ruhenden Ball in der Vorschau antippen." }
     }
 
     private fun selectBall(x: Float, y: Float) {
@@ -563,21 +568,23 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         markBall = false
         departure.reset()
         ballMarker.invalidate()
-        ui { clipText = "Ball ruhig liegen lassen. Sobald der Kreis grün ist, schlagen." }
+        ui { clipText = if (triggerSource == "camera") "Markierte Stelle kurz frei lassen."
+            else "Ball ruhig liegen lassen. Sobald der Kreis grün ist, schlagen." }
     }
 
     private fun resetDeparture() {
         markBall = false
         ballPoint = null
         departure.reset()
-        btnDetect.text = "Ball markieren"
+        clubAddress.reset()
+        btnDetect.text = if (triggerSource == "camera") "Ansprechposition markieren" else "Ball markieren"
         ballMarker.invalidate()
     }
 
     private val captureTick = object : Runnable {
         override fun run() {
             val point = ballPoint
-            if (point != null && resumed && link.connected && ballType == "foam"
+            if (point != null && resumed && link.connected && cameraEnabled()
                 && texture.isAvailable && frameAt > sampledAt) {
                 sampledAt = frameAt
                 sampleBall(point)
@@ -606,6 +613,24 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         val side = BallDeparture.PATCH_SIZE
         frame.getPixels(patch, 0, side, (point.x * w).toInt() - side / 2,
             (point.y * h).toInt() - side / 2, side, side)
+        if (triggerSource == "camera") {
+            val before = clubAddress.state
+            val current = clubAddress.sample(patch)
+            if (before == current) return
+            ballMarker.invalidate()
+            when (current) {
+                ClubAddress.State.WAITING -> ui { clipText = "Schlägerkopf hinter dem Ball kurz ruhig halten." }
+                ClubAddress.State.ADDRESSED -> ui { clipText = "Ansprechen erkannt. Jetzt ausholen." }
+                ClubAddress.State.TAKEAWAY -> {
+                    val id = newShotId("camera")
+                    resetDeparture()
+                    link.send(JSONObject().put("type", "camera_started").put("shot_id", id))
+                    onTrigger(id, 2.0, 7.0, 0.0)
+                }
+                ClubAddress.State.CALIBRATING -> Unit
+            }
+            return
+        }
         val wasReady = departure.ready
         if (departure.detect(patch)) {
             resetDeparture()
@@ -675,8 +700,8 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         status.text = listOf(
             linkText,
             when (ballType) {
-                "foam" -> "Luftball · Kameraauslösung"
-                "original" -> "Originalball · wartet auf Garmin R10"
+                "foam" -> "Luftball · " + if (cameraEnabled()) "Kameraauslösung" else "Garmin R10"
+                "original" -> "Originalball · " + if (cameraEnabled()) "Kameraauslösung" else "Garmin R10"
                 else -> ""
             },
             camText, fpsLine, temp,
@@ -730,12 +755,13 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         ui { flashBorder(); clipText = "Clip wird geschnitten …" }
     }
 
-    override fun onCaptureConfig(ballType: String) {
-        if (this.ballType == ballType) return
+    override fun onCaptureConfig(ballType: String, triggerSource: String) {
+        if (this.ballType == ballType && this.triggerSource == triggerSource) return
         this.ballType = ballType
+        this.triggerSource = triggerSource
         ui {
             resetDeparture()
-            btnDetect.visibility = if (ballType == "foam") View.VISIBLE else View.GONE
+            btnDetect.visibility = if (cameraEnabled()) View.VISIBLE else View.GONE
         }
     }
 

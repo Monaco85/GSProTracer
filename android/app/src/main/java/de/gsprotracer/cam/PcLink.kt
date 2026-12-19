@@ -25,7 +25,7 @@ class PcLink(private val listener: Listener) {
         fun onLinkState(connected: Boolean, text: String)
         fun statusJson(): JSONObject
         fun onUploadState(pending: Int, lastMessage: String)
-        fun onCaptureConfig(ballType: String)
+        fun onCaptureConfig(ballType: String, triggerSource: String)
         /** PC moechte ein Live-Bild (wird alle ~2 s erneuert, solange die Live-Seite offen ist). */
         fun onPreviewRequest()
         /** PC: fest auf Punkt (x, y im Live-Bild, 0..1) scharfstellen, oder auto = wieder Autofokus. */
@@ -134,7 +134,7 @@ class PcLink(private val listener: Listener) {
                 val port = msg.optInt("upload_port")
                 if (port !in 1..65535) return
                 uploadPort = port
-                listener.onCaptureConfig(type)
+                listener.onCaptureConfig(type, msg.optString("trigger_source", "legacy"))
                 if (!connected) {
                     connected = true
                     listener.onLinkState(true, "Connector verbunden ($host)")
