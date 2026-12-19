@@ -3,26 +3,23 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Versionsnummern kommen aus der CI (GitHub Actions): -PversionCode=… -PversionName=…
-// versionCode = GitHub-Laufnummer -> steigt mit jedem Build, die App erkennt Updates daran.
-val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-val ciVersionName = "1.0.$ciVersionCode"
+val cameraVersion = providers.gradleProperty("connectorVersionCode").orElse("2").get().toInt()
+val unsignedBuild = providers.gradleProperty("connectorUnsignedBuild").orNull == "true"
 
-// Fester Signaturschluessel, damit sich neue Versionen ueber die alte installieren lassen.
-// Wird in der CI aus GitHub-Secrets befuellt (siehe .github/workflows/android.yml).
-val keystorePath = System.getenv("TRACER_KEYSTORE")
-val hasReleaseKey = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
+val keystorePath = System.getenv("GOLF_CAMERA_KEYSTORE")
+val keystorePassword = System.getenv("GOLF_CAMERA_KEYSTORE_PASSWORD")
+val hasReleaseKey = !keystorePath.isNullOrBlank() && file(keystorePath).exists() && !keystorePassword.isNullOrBlank()
 
 android {
     namespace = "de.gsprotracer.cam"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "de.gsprotracer.cam"
+        applicationId = "de.gsprotracer.cam.connector"
         minSdk = 29
         targetSdk = 35
-        versionCode = ciVersionCode
-        versionName = ciVersionName
+        versionCode = cameraVersion
+        versionName = "1.0.$cameraVersion"
     }
 
     signingConfigs {
@@ -30,9 +27,9 @@ android {
             create("release") {
                 storeFile = file(keystorePath!!)
                 storeType = "pkcs12"
-                storePassword = System.getenv("TRACER_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("TRACER_KEY_ALIAS") ?: "tracer"
-                keyPassword = System.getenv("TRACER_KEY_PASSWORD") ?: System.getenv("TRACER_KEYSTORE_PASSWORD")
+                storePassword = keystorePassword
+                keyAlias = "connector-camera"
+                keyPassword = keystorePassword
             }
         }
     }
@@ -40,7 +37,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+            if (hasReleaseKey) signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {
@@ -49,6 +46,14 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+    }
+}
+
+tasks.matching { it.name == "packageRelease" }.configureEach {
+    doFirst {
+        check(hasReleaseKey || unsignedBuild) {
+            "Set the existing camera signing key or explicitly request an unsigned build for external signing."
+        }
     }
 }
 

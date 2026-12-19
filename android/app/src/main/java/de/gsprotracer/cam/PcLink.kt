@@ -25,6 +25,7 @@ class PcLink(private val listener: Listener) {
         fun onLinkState(connected: Boolean, text: String)
         fun statusJson(): JSONObject
         fun onUploadState(pending: Int, lastMessage: String)
+        fun onCaptureConfig(ballType: String)
         /** PC moechte ein Live-Bild (wird alle ~2 s erneuert, solange die Live-Seite offen ist). */
         fun onPreviewRequest()
         /** PC: fest auf Punkt (x, y im Live-Bild, 0..1) scharfstellen, oder auto = wieder Autofokus. */
@@ -34,6 +35,7 @@ class PcLink(private val listener: Listener) {
     companion object { private const val TAG = "PcLink" }
 
     @Volatile var host: String = ""
+    @Volatile var captureCode: String = ""
     @Volatile var controlPort: Int = 9300
     @Volatile var uploadPort: Int = 8090
     /** Rolle dieser Kamera: "hinten" (Down-the-Line, Linien/Analyse) oder "seitlich" (90 Grad, Face-On). */
@@ -88,18 +90,26 @@ class PcLink(private val listener: Listener) {
                 val s = Socket()
                 s.tcpNoDelay = true
                 s.keepAlive = true
-                s.connect(InetSocketAddress(h, controlPort), 3000)
                 socket = s
+                s.soTimeout = 8000
+                s.connect(InetSocketAddress(h, controlPort), 3000)
                 synchronized(writeLock) { out = s.getOutputStream() }
-                connected = true
-                listener.onLinkState(true, "PC verbunden ($h)")
                 send(listener.statusJson().put("type", "hello"))
-                uploadPending()
                 val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                var rejected = false
                 while (running) {
                     val line = reader.readLine() ?: break
-                    if (line.isBlank()) continue
-                    handle(line)
+                    val message = try { JSONObject(line) } catch (_: Exception) { continue }
+                    if (message.optString("type") == "pairing_error") {
+                        rejected = true
+                        break
+                    }
+                    handle(message)
+                }
+                if (rejected) {
+                    listener.onLinkState(false, "Verbindungscode am PC prüfen")
+                    sleep(3000)
+                    continue
                 }
             } catch (e: Exception) {
                 Log.i(TAG, "Verbindung: ${e.message}")
@@ -116,13 +126,28 @@ class PcLink(private val listener: Listener) {
         }
     }
 
-    private fun handle(line: String) {
-        val msg = try { JSONObject(line) } catch (_: Exception) { return }
+    private fun handle(msg: JSONObject) {
         when (msg.optString("type")) {
+            "capture_config" -> {
+                val type = msg.optString("ball_type")
+                if (type != "original" && type != "foam") return
+                val port = msg.optInt("upload_port")
+                if (port !in 1..65535) return
+                uploadPort = port
+                listener.onCaptureConfig(type)
+                if (!connected) {
+                    connected = true
+                    listener.onLinkState(true, "Connector verbunden ($host)")
+                    uploadPending()
+                }
+            }
             "trigger" -> {
+                if (!connected) return
+                val id = msg.optString("shot_id")
+                if (!id.matches(Regex("r10-[a-f0-9]{32}"))) return
                 msg.optInt("upload_port", 0).takeIf { it > 0 }?.let { uploadPort = it }
                 listener.onTrigger(
-                    msg.getString("shot_id"),
+                    id,
                     msg.optDouble("pre", 3.6),
                     msg.optDouble("post", 0.5),
                     msg.optDouble("delay", 0.0),
@@ -176,6 +201,7 @@ class PcLink(private val listener: Listener) {
     }
 
     fun send(obj: JSONObject) {
+        obj.put("code", captureCode)
         val bytes = (obj.toString() + "\n").toByteArray(Charsets.UTF_8)
         synchronized(writeLock) {
             val o = out ?: return
@@ -188,10 +214,11 @@ class PcLink(private val listener: Listener) {
     // ------------------------------------------------------------------ Upload
 
     /** Metadaten neben dem Clip ablegen und Upload anstossen. */
-    fun queueUpload(clip: HighSpeedRecorder.ClipInfo, device: String) {
+    fun queueUpload(clip: HighSpeedRecorder.ClipInfo, device: String, ballType: String) {
         val meta = JSONObject()
             .put("shot", clip.shotId)
             .put("fps", clip.fps)
+            .put("recorded_fps", clip.recordedFps)
             .put("w", clip.width)
             .put("h", clip.height)
             .put("dur", "%.4f".format(java.util.Locale.US, clip.durationSec))
@@ -199,7 +226,11 @@ class PcLink(private val listener: Listener) {
             .put("delay", clip.delaySec)
             .put("device", device)
             .put("cam", role)
-        File(clip.file.parentFile, clip.file.nameWithoutExtension + ".json").writeText(meta.toString())
+            .put("ball_type", ballType)
+        val file = File(clip.file.parentFile, clip.file.nameWithoutExtension + ".json")
+        val temp = File(file.parentFile, file.name + ".tmp")
+        temp.writeText(meta.toString())
+        check(temp.renameTo(file)) { "Clip-Metadaten konnten nicht gespeichert werden" }
         uploadPending()
     }
 
@@ -213,9 +244,9 @@ class PcLink(private val listener: Listener) {
                 val dir = uploadDir ?: return@execute
                 val files = dir.listFiles { f -> f.name.endsWith(".mp4") }?.sortedBy { it.name } ?: return@execute
                 for (f in files) {
-                    if (!running || host.isBlank()) break
+                    if (!running || !connected) break
                     val metaFile = File(dir, f.nameWithoutExtension + ".json")
-                    val meta = if (metaFile.exists()) JSONObject(metaFile.readText()) else JSONObject().put("shot", f.nameWithoutExtension)
+                    val meta = try { JSONObject(metaFile.readText()) } catch (_: Exception) { continue }
                     if (upload(f, meta)) {
                         f.delete(); metaFile.delete()
                         listener.onUploadState(pendingCount(), "Clip ${meta.optString("shot")} am PC ✓")
@@ -242,6 +273,7 @@ class PcLink(private val listener: Listener) {
             conn.connectTimeout = 4000
             conn.readTimeout = 30000
             conn.setRequestProperty("Content-Type", "video/mp4")
+            conn.setRequestProperty("X-Capture-Code", captureCode)
             conn.setFixedLengthStreamingMode(file.length())
             conn.outputStream.use { os -> file.inputStream().use { it.copyTo(os, 1 shl 16) } }
             conn.responseCode == 200

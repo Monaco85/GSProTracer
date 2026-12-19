@@ -11,8 +11,8 @@
 
     <application
         android:allowBackup="false"
-        android:label="GSPro Tracer Cam"
-        android:icon="@android:drawable/ic_menu_camera"
+        android:label="Golf Connector Kamera"
+        android:icon="@drawable/ic_connector_camera"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
 

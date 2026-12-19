@@ -1,0 +1,61 @@
+name: Golf Connector Kamera
+
+on:
+  push:
+    branches: [connector-camera]
+    paths:
+      - android/**
+      - .github/workflows/connector-camera.yml
+
+concurrency:
+  group: connector-camera-release
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Android SDK bereitstellen
+        run: sdkmanager "platforms;android-35" "build-tools;34.0.0" "build-tools;35.0.0"
+
+      - name: APK für die externe Signatur bauen
+        id: apk
+        working-directory: android
+        run: |
+          version=$((GITHUB_RUN_NUMBER + 2))
+          gradle --no-daemon "-PconnectorVersionCode=$version" -PconnectorUnsignedBuild=true assembleRelease
+          apk="$GITHUB_WORKSPACE/golf-connector-kamera-v$version-unsigned.apk"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$apk"
+
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          metadata="$("$tools/aapt" dump badging "$apk")"
+          grep -Fq "name='de.gsprotracer.cam.connector' versionCode='$version'" <<< "$metadata"
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: APK als internen Release-Entwurf bereitstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APK: ${{ steps.apk.outputs.path }}
+          VERSION: ${{ steps.apk.outputs.version }}
+        run: |
+          gh release create "connector-camera-build-v$VERSION" "$APK" --target "$GITHUB_SHA" --draft \
+            --title "Golf Connector Kamera · Signatur ausstehend · v$VERSION" \
+            --notes "Interner Build aus $GITHUB_SHA. Unsigned APK zur externen Signatur. Der öffentliche Update-Kanal ist connector-cam-latest."

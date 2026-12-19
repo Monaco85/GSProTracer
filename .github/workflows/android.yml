@@ -2,6 +2,7 @@ name: Android APK
 
 on:
   push:
+    branches-ignore: [connector-camera]
     paths:
       - "android/**"
       - ".github/workflows/android.yml"

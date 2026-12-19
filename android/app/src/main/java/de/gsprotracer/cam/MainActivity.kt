@@ -6,7 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
@@ -14,6 +18,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -30,9 +35,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
 
@@ -43,6 +48,8 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
     private lateinit var btnLock: Button
     private lateinit var btnDim: Button
     private lateinit var flash: View
+    private lateinit var btnDetect: Button
+    private lateinit var ballMarker: View
 
     private lateinit var recorder: HighSpeedRecorder
     private lateinit var link: PcLink
@@ -55,6 +62,17 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
     private var locked = false
     private var dimmed = false
     private var resumed = false
+    private var updateBusy = false
+    @Volatile private var ballType = ""
+    private val departure = BallDeparture()
+    private val patch = IntArray(BallDeparture.PATCH_SIZE * BallDeparture.PATCH_SIZE)
+    private var markBall = false
+    private var ballPoint: PointF? = null
+    private var frameAt = 0L
+    private var sampledAt = 0L
+    private var captureRaw: Bitmap? = null
+    private var captureFrame: Bitmap? = null
+    private val clipModes = ConcurrentHashMap<String, String>()
 
     private val prefs by lazy { getSharedPreferences("settings", Context.MODE_PRIVATE) }
 
@@ -81,6 +99,7 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         recorder.zoomRatio = prefs.getFloat("zoom", 1f)
         link = PcLink(this)
         link.host = prefs.getString("host", "") ?: ""
+        link.captureCode = prefs.getString("code", "") ?: ""
         link.uploadPort = prefs.getInt("upload_port", 8090)
         link.role = prefs.getString("role", "hinten") ?: "hinten"
         updateRoleButton()
@@ -88,9 +107,12 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
 
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { configureTransform(w, h); startCameraIfReady() }
-            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = configureTransform(w, h)
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                resetDeparture()
+                configureTransform(w, h)
+            }
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) { frameAt = SystemClock.uptimeMillis() }
         }
         updateRotateButton()
         updateFpsButton()
@@ -101,6 +123,7 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         }
         status.post(ticker)
         texture.post(previewTick)
+        texture.post(captureTick)
     }
 
     // ------------------------------------------------------------------ UI
@@ -111,7 +134,11 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         root.addView(texture, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
         // Antippen = an dieser Stelle (Ball) fest scharfstellen
         texture.setOnTouchListener { v, e ->
-            if (e.action == MotionEvent.ACTION_UP) { focusAtScreen(e.x, e.y); v.performClick() }
+            if (e.action == MotionEvent.ACTION_UP) {
+                focusAtScreen(e.x, e.y)
+                if (markBall) selectBall(e.x, e.y)
+                v.performClick()
+            }
             true
         }
         root.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
@@ -131,6 +158,20 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
             alpha = 0f
         }
         root.addView(flash, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        ballMarker = object : View(this) {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 3f
+            }
+            override fun onDraw(canvas: Canvas) {
+                val p = ballPoint ?: return
+                paint.color = if (departure.ready) Color.GREEN else Color.YELLOW
+                canvas.drawCircle(texture.left + p.x * texture.width, texture.top + p.y * texture.height,
+                    11f * resources.displayMetrics.density, paint)
+            }
+        }
+        root.addView(ballMarker, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         status = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -160,8 +201,12 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
             this.text = text; isAllCaps = false; setOnClickListener { onClick() }
         }.also { bar.addView(it) }
         button("Verbinden") { applyHost() }
+        btnDetect = button("Ball markieren") { startDeparture() }.apply { visibility = View.GONE }
+        button("Testclip") {
+            if (link.connected) onTrigger(newShotId("test"), 2.0, 0.8, 0.0)
+            else ui { clipText = "Zuerst mit dem Connector verbinden." }
+        }
         btnRole = button("Kamera: hinten") { toggleRole() }
-        button("Testclip") { onTrigger("test-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()), 2.0, 1.0, 0.0) }
         btnOrient = button("") { toggleOrientation() }
         btnRotate = button("Drehung") { cycleRotation() }
         btnLock = button("Belichtung/Fokus sperren") { toggleLock() }
@@ -178,11 +223,41 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
 
     private fun applyHost() {
         val h = ipField.text.toString().trim()
-        prefs.edit().putString("host", h).apply()
-        link.host = h
-        link.reconnect()
-        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(ipField.windowToken, 0)
-        ipField.clearFocus()
+        if (!h.matches(Regex("[A-Za-z0-9.-]+"))) {
+            ui { clipText = "IPv4-Adresse oder PC-Namen eingeben." }
+            return
+        }
+        val code = EditText(this).apply {
+            hint = "8 Zeichen aus den Connector-Einstellungen"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            setText(if (h == link.host) link.captureCode else "")
+        }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Verbindungscode")
+            .setView(code)
+            .setPositiveButton("Verbinden", null)
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val value = code.text.toString().trim().uppercase(Locale.ROOT)
+                if (!value.matches(Regex("[A-F0-9]{8}"))) {
+                    code.error = "Code aus den Connector-Einstellungen eingeben"
+                    return@setOnClickListener
+                }
+                prefs.edit().putString("host", h).putString("code", value).apply()
+                link.captureCode = value
+                link.host = h
+                link.reconnect()
+                resetDeparture()
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                    .hideSoftInputFromWindow(ipField.windowToken, 0)
+                ipField.clearFocus()
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
     }
 
     private lateinit var btnFocus: Button
@@ -242,6 +317,7 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
     }
 
     private fun toggleOrientation() {
+        resetDeparture()
         prefs.edit().putBoolean("portrait", !isPortrait()).apply()
         applyOrientation()
         texture.postDelayed({ configureTransform(texture.width, texture.height) }, 400)
@@ -281,6 +357,7 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
     }
 
     private fun restartCamera() {
+        resetDeparture()
         recorder.stop()
         camRunning = false
         camText = "Kamera startet neu …"
@@ -297,6 +374,7 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
 
     private fun toggleZoom() {
         val r = recorder.zoomRange ?: return
+        resetDeparture()
         val z = if (recorder.zoomRatio < 0.99f) 1f else r.lower
         prefs.edit().putFloat("zoom", z).apply()
         recorder.setZoom(z)
@@ -313,55 +391,72 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
     }
 
     private fun showUpdateDialog() {
+        if (updateBusy) {
+            ui { clipText = "Die Update-Suche läuft bereits." }
+            return
+        }
         val updater = Updater(this)
-        val pad = 32
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
-        val info = TextView(this).apply {
-            text = "Installiert: ${updater.installedName()} (Build ${updater.installedBuild()})"
-        }
+        val status = TextView(this).apply { text = "Installiert: ${updater.installedName()}" }
         val tokenField = EditText(this).apply {
-            hint = "GitHub-Token (nur bei privatem Repo nötig)"
-            setText(updater.token)
+            hint = "GitHub-Token (nur beim privaten Repository)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            isSingleLine = true
+            setText(updater.token)
         }
-        box.addView(info); box.addView(tokenField)
-        val dlg = android.app.AlertDialog.Builder(this)
-            .setTitle("App-Update")
-            .setView(box)
+        val padding = (20 * resources.displayMetrics.density).toInt()
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padding, padding, padding, 0)
+            addView(status)
+            addView(tokenField)
+        }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Kamera-App aktualisieren")
+            .setView(content)
             .setPositiveButton("Nach Update suchen", null)
             .setNegativeButton("Schließen", null)
             .create()
-        dlg.setOnShowListener {
-            val btn = dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
-            btn.setOnClickListener {
-                updater.token = tokenField.text.toString()
-                btn.isEnabled = false
-                info.text = "Suche …"
-                Thread {
-                    val msg: String = try {
-                        val r = updater.latest()
-                        if (r.build <= updater.installedBuild()) {
-                            "Aktuell – neuester Build ist ${r.build}."
-                        } else {
-                            val f = updater.download(r) { pct -> runOnUiThread { info.text = "Lade Build ${r.build} … $pct %" } }
-                            runOnUiThread {
-                                if (!updater.install(this, f))
-                                    info.text = "Bitte „Unbekannte Apps installieren“ erlauben, dann erneut tippen."
-                            }
-                            "Build ${r.build} geladen – Installation bestätigen."
+        dialog.setOnShowListener {
+            val action = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            var downloaded: File? = null
+            action.setOnClickListener {
+                val ready = downloaded
+                if (ready != null) {
+                    runCatching { updater.install(this, ready) }.onSuccess { started ->
+                        if (!started) status.text = "Installation aus dieser Quelle erlauben, dann erneut tippen."
+                    }.onFailure { status.text = "Android-Installer konnte nicht gestartet werden." }
+                    return@setOnClickListener
+                }
+                val input = tokenField.text.toString()
+                updateBusy = true
+                action.isEnabled = false
+                status.text = "Suche nach neuer Version …"
+                Thread({
+                    val result = runCatching {
+                        updater.token = input
+                        val release = updater.latest()
+                        if (release.build <= updater.installedBuild()) null
+                        else updater.download(release) { progress ->
+                            runOnUiThread { if (dialog.isShowing) status.text = "Lade Version ${release.build}: $progress %" }
                         }
-                    } catch (e: Exception) {
-                        "⚠ ${e.message}"
                     }
                     runOnUiThread {
-                        if (!info.text.startsWith("Bitte")) info.text = msg
-                        btn.isEnabled = true
+                        updateBusy = false
+                        if (!dialog.isShowing || isDestroyed) return@runOnUiThread
+                        action.isEnabled = true
+                        result.onSuccess { apk ->
+                            downloaded = apk
+                            if (apk == null) status.text = "Die installierte Version ist aktuell."
+                            else {
+                                status.text = "Update heruntergeladen. Android fragt vor der Installation nach."
+                                action.text = "Installieren"
+                            }
+                        }.onFailure { status.text = it.message ?: "Update fehlgeschlagen." }
                     }
-                }.start()
+                }, "camera-update").start()
             }
         }
-        dlg.show()
+        dialog.show()
     }
 
     @Suppress("DEPRECATION")
@@ -441,6 +536,86 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         previewUntil = android.os.SystemClock.uptimeMillis() + 5000
     }
 
+    private fun newShotId(prefix: String) = "$prefix-${UUID.randomUUID().toString().replace("-", "")}"
+
+    private fun startDeparture() {
+        if (markBall || ballPoint != null) {
+            resetDeparture()
+            ui { clipText = "Kameraauslösung abgebrochen." }
+            return
+        }
+        if (ballType != "foam" || !link.connected || recorder.bufferedSeconds() < 1.0) {
+            ui { clipText = "Auf die Verbindung und mindestens eine Sekunde Kamerapuffer warten." }
+            return
+        }
+        markBall = true
+        btnDetect.text = "Abbrechen"
+        ui { clipText = "Ruhenden Ball in der Vorschau antippen." }
+    }
+
+    private fun selectBall(x: Float, y: Float) {
+        val point = PointF(x / texture.width, y / texture.height)
+        if (point.x !in 0.07f..0.93f || point.y !in 0.07f..0.93f) {
+            ui { clipText = "Ball mit etwas Abstand zum Bildrand platzieren und erneut antippen." }
+            return
+        }
+        ballPoint = point
+        markBall = false
+        departure.reset()
+        ballMarker.invalidate()
+        ui { clipText = "Ball ruhig liegen lassen. Sobald der Kreis grün ist, schlagen." }
+    }
+
+    private fun resetDeparture() {
+        markBall = false
+        ballPoint = null
+        departure.reset()
+        btnDetect.text = "Ball markieren"
+        ballMarker.invalidate()
+    }
+
+    private val captureTick = object : Runnable {
+        override fun run() {
+            val point = ballPoint
+            if (point != null && resumed && link.connected && ballType == "foam"
+                && texture.isAvailable && frameAt > sampledAt) {
+                sampledAt = frameAt
+                sampleBall(point)
+            }
+            texture.postDelayed(this, 100)
+        }
+    }
+
+    private fun sampleBall(point: PointF) {
+        val portrait = texture.height > texture.width
+        val w = if (portrait) 360 else 640
+        val h = if (portrait) 640 else 360
+        if (captureRaw?.width != w) {
+            captureRaw?.recycle()
+            captureFrame?.recycle()
+            captureRaw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            captureFrame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        }
+        val raw = texture.getBitmap(captureRaw!!) ?: return
+        val frame = captureFrame!!
+        val sx = w.toFloat() / texture.width
+        val sy = h.toFloat() / texture.height
+        val matrix = Matrix().apply { setScale(1 / sx, 1 / sy); postConcat(viewMatrix); postScale(sx, sy) }
+        frame.eraseColor(Color.BLACK)
+        Canvas(frame).drawBitmap(raw, matrix, null)
+        val side = BallDeparture.PATCH_SIZE
+        frame.getPixels(patch, 0, side, (point.x * w).toInt() - side / 2,
+            (point.y * h).toInt() - side / 2, side, side)
+        val wasReady = departure.ready
+        if (departure.detect(patch)) {
+            resetDeparture()
+            onTrigger(newShotId("foam"), 3.0, 0.8, 0.0)
+        } else if (!wasReady && departure.ready) {
+            ballMarker.invalidate()
+            ui { clipText = "Bereit. Luftball schlagen." }
+        }
+    }
+
     // ------------------------------------------------------------------ Lifecycle
 
     override fun onResume() {
@@ -453,6 +628,7 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
 
     override fun onPause() {
         resumed = false
+        resetDeparture()
         recorder.stop()
         camRunning = false
         super.onPause()
@@ -460,6 +636,9 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
 
     override fun onDestroy() {
         texture.removeCallbacks(previewTick)
+        texture.removeCallbacks(captureTick)
+        captureRaw?.recycle()
+        captureFrame?.recycle()
         previewWorker.shutdownNow()
         recorder.release()
         link.shutdown()
@@ -494,7 +673,13 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
         val temp = batteryTemp()?.let { "Akku %.0f °C".format(it) + if (it >= 43) "  ⚠ zu warm!" else "" } ?: ""
         val pending = link.pendingCount()
         status.text = listOf(
-            linkText, camText, fpsLine, temp,
+            linkText,
+            when (ballType) {
+                "foam" -> "Luftball · Kameraauslösung"
+                "original" -> "Originalball · wartet auf Garmin R10"
+                else -> ""
+            },
+            camText, fpsLine, temp,
             if (pending > 0) "Uploads offen: $pending" else "",
             uploadText, clipText
         ).filter { it.isNotBlank() }.joinToString("\n")
@@ -518,23 +703,50 @@ class MainActivity : Activity(), HighSpeedRecorder.Listener, PcLink.Listener {
     override fun onCameraError(text: String) = ui { camText = "⚠ $text"; camRunning = false }
 
     override fun onClipReady(clip: HighSpeedRecorder.ClipInfo) {
-        link.queueUpload(clip, "${Build.MANUFACTURER} ${Build.MODEL}")
+        val mode = clipModes.remove(clip.shotId) ?: return
+        try {
+            link.queueUpload(clip, "${Build.MANUFACTURER} ${Build.MODEL}", mode)
+        } catch (_: Exception) {
+            ui { clipText = "Clip gespeichert, Metadaten konnten nicht geschrieben werden." }
+            return
+        }
         ui { clipText = "Clip ${clip.shotId}: %.2f s gespeichert".format(clip.durationSec) }
     }
 
-    override fun onClipFailed(shotId: String, reason: String) = ui { clipText = "⚠ Clip $shotId: $reason" }
-
-    // ------------------------------------------------------------------ PcLink.Listener
-
-    override fun onTrigger(shotId: String, pre: Double, post: Double, delay: Double) {
-        // sofort (im Netzwerk-Thread) ausloesen -> Zeitpunkt so genau wie moeglich
-        recorder.requestClip(shotId, pre, post, delay, clipDir)
-        prefs.edit().putInt("upload_port", link.uploadPort).apply()
-        ui { flashBorder(); clipText = "Schuss erkannt → Clip $shotId wird geschnitten …" }
+    override fun onClipFailed(shotId: String, reason: String) {
+        clipModes.remove(shotId)
+        ui { clipText = "Clip $shotId: $reason" }
     }
 
-    override fun onLinkState(connected: Boolean, text: String) = ui { linkText = text }
+    override fun onTrigger(shotId: String, pre: Double, post: Double, delay: Double) {
+        val mode = when {
+            shotId.startsWith("r10-") -> "original"
+            shotId.startsWith("foam-") -> "foam"
+            else -> ballType
+        }
+        if (mode.isBlank()) return
+        clipModes[shotId] = mode
+        recorder.requestClip(shotId, pre, post, delay, clipDir)
+        ui { flashBorder(); clipText = "Clip wird geschnitten …" }
+    }
 
+    override fun onCaptureConfig(ballType: String) {
+        if (this.ballType == ballType) return
+        this.ballType = ballType
+        ui {
+            resetDeparture()
+            btnDetect.visibility = if (ballType == "foam") View.VISIBLE else View.GONE
+        }
+    }
+
+    override fun onLinkState(connected: Boolean, text: String) = ui {
+        linkText = text
+        if (!connected) {
+            ballType = ""
+            resetDeparture()
+            btnDetect.visibility = View.GONE
+        }
+    }
     override fun onUploadState(pending: Int, lastMessage: String) = ui { uploadText = lastMessage }
 
     override fun statusJson(): JSONObject {
